@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CRTCAL_VERSION "1.0.0"
+#define CRTCAL_VERSION "1.0.1"
 #define NPATTERNS 8
 
 typedef enum { ASPECT_PILLARBOX = 0, ASPECT_FILL = 1 } AspectMode;

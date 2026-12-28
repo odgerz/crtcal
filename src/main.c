@@ -1,5 +1,4 @@
 #include "crtcal.h"
-#include <GL/gl.h>
 #include <SDL2/SDL.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -71,19 +70,6 @@ static bool save_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
     return ok;
 }
 
-/* Read back the GL framebuffer (bottom-up) into a top-down RGB buffer. */
-static bool read_gl(uint8_t *dst, int w, int h) {
-    size_t stride = (size_t)w * 3u;
-    uint8_t *tmp = malloc(stride * (size_t)h);
-    if (!tmp) return false;
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, tmp);
-    for (int y = 0; y < h; y++)
-        memcpy(dst + stride * (size_t)y, tmp + stride * (size_t)(h - 1 - y), stride);
-    free(tmp);
-    return true;
-}
-
 /* ---------------- CLI ---------------- */
 typedef struct {
     int pattern;          /* -1 = default */
@@ -95,6 +81,7 @@ typedef struct {
     const char *shot_pattern;
     int shot_hud;         /* -1 unset, 0 off, 1 on */
     bool self_test;
+    int res_w, res_h;      /* --res WxH, 0 = default */
     bool help;
     char err[160];
 } CliOpts;
@@ -106,6 +93,23 @@ static int parse_pattern(const char *s) {
     for (int i = 0; i < NPATTERNS; i++) if (strcmp(s, names[i]) == 0) return i;
     if (strcmp(s, "dots") == 0) return 2;
     return -1;
+}
+
+/* Parse "WxH" (also "WXH"); both dimensions 64..8192. */
+static bool parse_res(const char *v, int *w, int *h) {
+    if (!v || !*v) return false;
+    char *end = NULL;
+    errno = 0;
+    long lw = strtol(v, &end, 10);
+    if (errno != 0 || end == v || (*end != 'x' && *end != 'X')) return false;
+    const char *hv = end + 1;
+    if (*hv < '0' || *hv > '9') return false;
+    errno = 0;
+    long lh = strtol(hv, &end, 10);
+    if (errno != 0 || *end != '\0') return false;
+    if (lw < 64 || lw > 8192 || lh < 64 || lh > 8192) return false;
+    *w = (int)lw; *h = (int)lh;
+    return true;
 }
 
 static int parse_cli(int argc, char **argv, CliOpts *o) {
@@ -142,6 +146,10 @@ static int parse_cli(int argc, char **argv, CliOpts *o) {
             if (i + 1 >= argc) { snprintf(o->err, sizeof(o->err), "Error: --screenshot-pattern needs a value"); return 2; }
             o->shot_pattern = argv[++i]; shotpat_given = true;
             if (parse_pattern(o->shot_pattern) < 0) { snprintf(o->err, sizeof(o->err), "Error: --screenshot-pattern must be 1..8 or a pattern name"); return 2; }
+        } else if (strcmp(a, "--res") == 0) {
+            if (i + 1 >= argc) { snprintf(o->err, sizeof(o->err), "Error: --res needs a value WxH"); return 2; }
+            const char *v = argv[++i];
+            if (!parse_res(v, &o->res_w, &o->res_h)) { snprintf(o->err, sizeof(o->err), "Error: --res must be WxH with W 64..8192 and H 64..8192 (e.g. 720x480)"); return 2; }
         } else if (strcmp(a, "--screenshot-hud") == 0) {
             if (i + 1 >= argc) { snprintf(o->err, sizeof(o->err), "Error: --screenshot-hud needs a value"); return 2; }
             const char *v = argv[++i]; shothud_given = true;
@@ -169,6 +177,7 @@ static void usage(void) {
     printf("  --aspect <pillarbox|fill>\n");
     printf("  --range <full|studio>\n");
     printf("  --fullscreen            start fullscreen (HUD hidden unless toggled)\n");
+    printf("  --res <WxH>             windowed / screenshot size (default 1280x720)\n");
     printf("  --screenshot <file.png> [--screenshot-pattern <name>] [--screenshot-hud <on|off>]\n");
     printf("  --self-test             run the deterministic self-test\n");
     printf("  --help\n");
@@ -215,36 +224,94 @@ static void audio_shutdown(void) {
     if (g_audio) { SDL_CloseAudioDevice(g_audio); g_audio = 0; }
 }
 
-/* ---------------- GL present ---------------- */
-static GLuint g_tex = 0;
+/* ---------------- SDL_Renderer present (no OpenGL) ----------------
+   Pure SDL_Renderer + 32-bit streaming texture. Works on the Buster legacy
+   DispmanX driver (SDL_VIDEODRIVER=rpi), KMSDRM, X11/Wayland and dummy. */
+typedef struct {
+    SDL_Renderer *ren;
+    SDL_Texture *tex;
+    SDL_PixelFormat *fmt;
+    int w, h;
+} Presenter;
 
-static void present(const Frame *f) {
-    if (!g_tex) glGenTextures(1, &g_tex);
-    glViewport(0, 0, f->w, f->h);
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_LIGHTING);
-    glEnable(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, g_tex);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, f->w, f->h, 0, GL_RGB, GL_UNSIGNED_BYTE, f->px);
-    glColor3f(1.0f, 1.0f, 1.0f);
-    /* buffer is top-down; GL window origin is bottom-left, so flip V */
-    glBegin(GL_QUADS);
-    glTexCoord2f(0.0f, 1.0f); glVertex2f(-1.0f, -1.0f);
-    glTexCoord2f(1.0f, 1.0f); glVertex2f(1.0f, -1.0f);
-    glTexCoord2f(1.0f, 0.0f); glVertex2f(1.0f, 1.0f);
-    glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f, 1.0f);
-    glEnd();
-    glDisable(GL_TEXTURE_2D);
+static SDL_Renderer *create_renderer(SDL_Window *win, bool vsync) {
+    SDL_Renderer *ren = NULL;
+    if (vsync) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    return ren;
+}
+
+static void presenter_drop_texture(Presenter *pr) {
+    if (pr->tex) { SDL_DestroyTexture(pr->tex); pr->tex = NULL; }
+    pr->w = 0; pr->h = 0;
+}
+
+static bool presenter_init(Presenter *pr, SDL_Window *win, bool vsync) {
+    memset(pr, 0, sizeof(*pr));
+    /* Nearest-neighbor, pixel-exact scaling (must be set before textures exist). */
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    pr->ren = create_renderer(win, vsync);
+    if (!pr->ren) return false;
+    pr->fmt = SDL_AllocFormat(SDL_PIXELFORMAT_ARGB8888);
+    if (!pr->fmt) { SDL_DestroyRenderer(pr->ren); pr->ren = NULL; return false; }
+    return true;
+}
+
+static void presenter_shutdown(Presenter *pr) {
+    presenter_drop_texture(pr);
+    if (pr->fmt) { SDL_FreeFormat(pr->fmt); pr->fmt = NULL; }
+    if (pr->ren) { SDL_DestroyRenderer(pr->ren); pr->ren = NULL; }
+}
+
+/* Output size in real pixels (falls back to the window size). */
+static void output_size(const Presenter *pr, SDL_Window *win, int *w, int *h) {
+    int ow = 0, oh = 0;
+    if (!pr->ren || SDL_GetRendererOutputSize(pr->ren, &ow, &oh) != 0 || ow <= 0 || oh <= 0)
+        SDL_GetWindowSize(win, &ow, &oh);
+    *w = ow; *h = oh;
+}
+
+/* Pack the RGB24 CPU framebuffer into the locked 32-bit streaming texture. */
+static bool presenter_upload(Presenter *pr, const Frame *f) {
+    if (!pr->tex || pr->w != f->w || pr->h != f->h) {
+        presenter_drop_texture(pr);
+        pr->tex = SDL_CreateTexture(pr->ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, f->w, f->h);
+        if (!pr->tex) return false;
+        pr->w = f->w; pr->h = f->h;
+    }
+    void *pixels = NULL;
+    int pitch = 0;
+    if (SDL_LockTexture(pr->tex, NULL, &pixels, &pitch) != 0) {
+        /* Texture may have been lost on a device reset: recreate once. */
+        presenter_drop_texture(pr);
+        pr->tex = SDL_CreateTexture(pr->ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, f->w, f->h);
+        if (!pr->tex) return false;
+        pr->w = f->w; pr->h = f->h;
+        if (SDL_LockTexture(pr->tex, NULL, &pixels, &pitch) != 0) return false;
+    }
+    if (pitch < f->w * 4) { SDL_UnlockTexture(pr->tex); return false; }
+    for (int y = 0; y < f->h; y++) {
+        uint8_t *dst = (uint8_t *)pixels + (size_t)y * (size_t)pitch;
+        const uint8_t *src = f->px + (size_t)y * (size_t)f->w * 3u;
+        for (int x = 0; x < f->w; x++) {
+            Uint32 v = SDL_MapRGB(pr->fmt, src[0], src[1], src[2]);
+            memcpy(dst + (size_t)x * 4u, &v, 4u);
+            src += 3;
+        }
+    }
+    SDL_UnlockTexture(pr->tex);
+    return true;
+}
+
+static bool present(Presenter *pr, const Frame *f) {
+    if (!presenter_upload(pr, f)) return false;
+    SDL_SetRenderDrawColor(pr->ren, 0, 0, 0, 255);
+    SDL_RenderClear(pr->ren);
+    /* 1:1 when the texture matches the output; nearest scaling otherwise. */
+    if (SDL_RenderCopy(pr->ren, pr->tex, NULL, NULL) != 0) return false;
+    SDL_RenderPresent(pr->ren);
+    return true;
 }
 
 static bool frame_resize(Frame *f, int w, int h) {
@@ -1048,25 +1115,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN;
+    int win_w = o.res_w > 0 ? o.res_w : 1280;
+    int win_h = o.res_h > 0 ? o.res_h : 720;
+    Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN;
     if (o.fullscreen) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-    SDL_Window *win = SDL_CreateWindow("CRTCAL - Section-09 CRT & VHS Bench", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720, flags);
+    SDL_Window *win = SDL_CreateWindow("CRTCAL - Section-09 CRT & VHS Bench", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h, flags);
     if (!win) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
-    SDL_GLContext ctx = SDL_GL_CreateContext(win);
-    if (!ctx) {
-        fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+    Presenter pr;
+    if (!presenter_init(&pr, win, !o.shot_path)) {
+        fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
         SDL_DestroyWindow(win);
         SDL_Quit();
         return 1;
     }
-    SDL_GL_SetSwapInterval(o.shot_path ? 0 : 1);
     /* Never leave the mouse pointer sitting on the CRT glass. */
     SDL_ShowCursor(SDL_DISABLE);
 
@@ -1075,21 +1140,19 @@ int main(int argc, char **argv) {
 
     if (o.shot_path) {
         int cw, ch;
-        SDL_GL_GetDrawableSize(win, &cw, &ch);
+        output_size(&pr, win, &cw, &ch);
         if (!frame_resize(&f, cw, ch)) { fprintf(stderr, "Out of memory\n"); rc = 1; }
         else {
             st.frame = 90;
             render_pattern(&st, &f);
-            present(&f);
-            glFinish();
-            uint8_t *rb = malloc((size_t)cw * (size_t)ch * 3u);
-            bool ok = rb && read_gl(rb, cw, ch) && save_png_rgb(o.shot_path, rb, cw, ch);
-            free(rb);
+            /* Pixel-exact: the PNG is written straight from the CPU buffer
+               that gets blitted, with no GPU readback. */
+            bool ok = save_png_rgb(o.shot_path, f.px, f.w, f.h);
             if (!ok) { fprintf(stderr, "Failed to write screenshot %s\n", o.shot_path); rc = 1; }
-            SDL_GL_SwapWindow(win);
+            present(&pr, &f);
         }
         free(f.px);
-        SDL_GL_DeleteContext(ctx);
+        presenter_shutdown(&pr);
         SDL_DestroyWindow(win);
         SDL_Quit();
         return rc;
@@ -1106,6 +1169,8 @@ int main(int argc, char **argv) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) running = false;
+            if (ev.type == SDL_RENDER_TARGETS_RESET || ev.type == SDL_RENDER_DEVICE_RESET)
+                presenter_drop_texture(&pr);   /* recreated on the next upload */
             if (ev.type == SDL_KEYDOWN && !ev.key.repeat) {
                 SDL_Keycode k = ev.key.keysym.sym;
                 if (k == SDLK_q || k == SDLK_ESCAPE) running = false;
@@ -1139,17 +1204,18 @@ int main(int argc, char **argv) {
         while (accum >= 1.0 / 60.0) { st.frame++; accum -= 1.0 / 60.0; }
 
         int cw, ch;
-        SDL_GL_GetDrawableSize(win, &cw, &ch);
+        output_size(&pr, win, &cw, &ch);
         if (!frame_resize(&f, cw, ch)) { running = false; rc = 1; break; }
         render_pattern(&st, &f);
-        present(&f);
-        SDL_GL_SwapWindow(win);
+        if (!present(&pr, &f)) {
+            fprintf(stderr, "Present failed: %s\n", SDL_GetError());
+            running = false; rc = 1; break;
+        }
     }
 
     audio_shutdown();
     free(f.px);
-    if (g_tex) glDeleteTextures(1, &g_tex);
-    SDL_GL_DeleteContext(ctx);
+    presenter_shutdown(&pr);
     SDL_DestroyWindow(win);
     SDL_Quit();
     return rc;

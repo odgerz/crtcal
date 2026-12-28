@@ -1,22 +1,8 @@
 # CRTCAL
 
-A bench-grade **CRT & VHS test-pattern generator** with a cyberpunk-retro-future *Ghost in the Shell* (1995 / SAC) Section-09 tactical HUD. Patterns are rasterized pixel-exactly on the CPU and presented 1:1 through SDL2 + OpenGL with nearest filtering, so every calibration level lands on the glass as the exact code value.
+A bench-grade **CRT & VHS test-pattern generator** with a cyberpunk-retro-future *Ghost in the Shell* (1995 / SAC) Section-09 tactical HUD. Patterns are rasterized pixel-exactly on the CPU and presented 1:1 through SDL2's `SDL_Renderer` with nearest-neighbor scaling, so every calibration level lands on the glass as the exact code value.
 
 Built for calibrating a Philips **13PR10** 13" NTSC set and small 5" CRTs, fed from composite / RF / a scan converter.
-
-
-![75% SMPTE EG 1-1990 color bars with PLUGE and Section-09 HUD](screenshots/smpte.png)
-
-*75% SMPTE EG 1-1990 color bars with PLUGE and Section-09 HUD.*
-
-![Unobstructed 4:3 overscan, geometry, and 5-circle linearity grid](screenshots/grid.png)
-
-*Unobstructed 4:3 overscan, geometry, and 5-circle linearity grid.*
-
-![90s fake VCR blue-screen PLAY SP OSD mode](screenshots/vcr.png)
-
-*90s fake VCR blue-screen PLAY SP OSD mode.*
-
 
 ## Build
 
@@ -25,13 +11,17 @@ make
 ./crtcal
 ```
 
-Dependencies: `gcc`, SDL2, libGL, libm, zlib (PNG screenshots). Same stack as `stomp3d` and `glnac`. Audio falls back to silence if no device is available.
+Dependencies: `gcc`, `make`, SDL2, libm, zlib (PNG screenshots). No OpenGL or Mesa development packages are needed.
+
+```sh
+sudo apt install gcc make libsdl2-dev zlib1g-dev
+```
+
+Audio falls back to silence if no device is available.
 
 ```sh
 make test        # ./crtcal --self-test
 ```
-
-`--self-test` runs **446/446** checks.
 
 ## Patterns
 
@@ -74,6 +64,7 @@ At widths of 400 px or less (such as 320x240) the HUD switches to a compact sing
 --aspect <pillarbox|fill>
 --range <full|studio>
 --fullscreen
+--res <WxH>             windowed / screenshot size (default 1280x720)
 --screenshot <file.png> [--screenshot-pattern <name>] [--screenshot-hud <on|off>]
 --self-test
 --help
@@ -81,7 +72,36 @@ At widths of 400 px or less (such as 320x240) the HUD switches to a compact sing
 
 Invalid arguments print an error and exit 2. A screenshot that cannot be written exits 1. `--pattern dots` is an alias for the convergence pattern (pattern 3).
 
-Screenshots never follow symlinks and refuse FIFOs, directories and other non-regular files (exit 1). `--screenshot` draws the HUD by default in windowed mode; with `--fullscreen` the HUD stays off unless `--screenshot-hud on` is given. The mouse pointer is always hidden inside the calibration window.
+Screenshots never follow symlinks and refuse FIFOs, directories and other non-regular files (exit 1). `--screenshot` draws the HUD by default in windowed mode; with `--fullscreen` the HUD stays off unless `--screenshot-hud on` is given. The mouse pointer is always hidden inside the calibration window. `--res WxH` (each side 64..8192) sets the windowed size; in fullscreen the display mode decides the size. Screenshots are written straight from the CPU framebuffer, so they are pixel-exact on every video driver, including `dummy`.
+
+## Raspberry Pi Zero (Raspbian Buster legacy composite & KMSDRM)
+
+`crtcal` 1.0.1 draws with a plain `SDL_Renderer` and a 32-bit (`ARGB8888`) streaming texture, nearest-neighbor, with hardware VSync when the driver offers it. It links only SDL2, libm and zlib, with no OpenGL. The renderer is tried in this order: accelerated + VSync, accelerated, then software. No X11 is required on the console drivers.
+
+**Raspbian Buster, legacy DispmanX / VideoCore IV driver.** In `/boot/config.txt`, leave the KMS overlays commented out so the legacy firmware driver is used, and set composite output:
+
+```
+#dtoverlay=vc4-kms-v3d
+#dtoverlay=vc4-fkms-v3d
+enable_tvout=1
+sdtv_mode=16    # progressive NTSC (240p); use sdtv_mode=0 for interlaced NTSC (480i)
+```
+
+The `rpi` video driver (DispmanX) is only in SDL2 builds configured with `--enable-video-rpi`. If `SDL_VIDEODRIVER=rpi ./crtcal` reports that the video driver is unavailable, build SDL2 from source with that option. Then, from the console:
+
+```sh
+SDL_VIDEODRIVER=rpi ./crtcal --fullscreen
+```
+
+For 240p, `--aspect fill` (`A`) maps the patterns 1:1 onto the 320x240 frame.
+
+**Raspberry Pi OS Bullseye / Bookworm, KMSDRM.** From the console, with no desktop running:
+
+```sh
+SDL_VIDEODRIVER=kmsdrm ./crtcal --fullscreen
+```
+
+**Desktop X11 / Wayland.** Just run `./crtcal`; SDL picks the driver.
 
 ## CRT calibration quick guide (Philips 13PR10 / 5" CRTs)
 

@@ -1,6 +1,6 @@
 CC = gcc
 CFLAGS = -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wconversion -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
-LDLIBS = -lSDL2 -lGL -lm -lz
+LDLIBS = -lSDL2 -lm -lz
 
 SRCS = src/pattern.c src/hud.c src/main.c
 OBJS = $(SRCS:.c=.o)
